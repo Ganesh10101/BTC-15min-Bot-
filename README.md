@@ -1,167 +1,75 @@
-# Kalshi KXBTC15M | 1¢ Reversal Research
+# KXBTC15M — One Win, One Evening
 
-**Group 2 — Week 1 Prediction Market Deliverable**  
-**Team:** Ganesh Kaladi · Daniel Petrov · Gautam Tangirala  
-**Status:** Read-only historical collector implemented; strategy not validated or deployed.
+Python 3.10+ implementation of the final Canva strategy. **Default mode is Kalshi's demo exchange (mock funds).** Live order placement is explicitly opt-in. Local tests exercise a fake exchange; neither demo nor production order placement has been tested here.
 
-> **Research only.** The existing `kalshi_nov13` work describes a local-fixture-tested, read-only collector. Its example records are **synthetic**, not live trading evidence. This project does not currently place, amend, or cancel orders, and no profitable backtest is claimed.
+## Strategy
 
-## 1. Project overview
+- Restrict discovery to `KXBTC15M`, not other BTC series.
+- Every day, including weekends, use Eastern Time (`America/New_York`). The first contract interval opens at 17:00 and closes at 17:15. The last opens at 21:45 and closes at 22:00. These are 20 scheduled slots, not 21.
+- Submit one post-only resting limit order for 100 YES contracts at $0.01, and one for 100 NO contracts at $0.01. Two orders of 100 contracts, not 200 separate orders. In Kalshi's V2 YES-book representation the NO purchase is an ask at $0.99. The requests are sequential; they are not atomic. If the first request reports a fill before the second request, the opposite order is not sent.
+- On the first detected partial or full fill, cancel the opposite bid. Allow the remaining original-side order to fill until the market closes. Both orders expire on the exchange at market close. Polling and cancellation are not instantaneous. If both sides receive fills, cancel any remainder and halt the session as a safety override.
+- Hold purchased contracts to official binary settlement. A positive quantity on the winning outcome locks that evening, even if fewer than 100 contracts filled. A losing settlement or no fill does not lock the evening.
+- The bot does not place new orders while a previous market is unresolved. It skips a slot when its first 60 seconds have passed, rather than entering late; a delayed settlement can therefore reduce the number of attempts. The daily lock is persisted across restart. On the next Eastern calendar day a new session is eligible only at 17:00.
+- Uses a conservative daily **order reservation** cap: $40 = 20 slots × 2 sides × 100 contracts × $0.01. This is NOT a guaranteed maximum total loss (fees and other account positions are excluded). One fully filled side costs $1; both cost $2. The pitch's single-side model gives a $20 maximum stake per full session. Actual fills and fees may differ. The program reports settlement P&L using the limit price and actual reported fees, not an assumed zero fee. No leverage, doubling, automatic transfers or sell-to-exit.
+- Explicitly halts the session on uncertainty, API failure, ambiguous submission, nonbinary settlement, or dual fills. No automatic re-submission of an ambiguous POST. The program keeps reconciling and will not open any further positions until pending intents are resolved. In case of an ambiguous submission absent from the API, it may block indefinitely; see recovery below.
 
-We are investigating whether resting **$0.01 limit BUY orders on both YES and NO** in Kalshi's **15-minute Bitcoin Up/Down series (`KXBTC15M`)** can capture rare, large price reversals at a frequency sufficient to produce positive **net** expected value. We will collect market and trade data, distinguish observable trades from hypothetical order fills, and test a cooldown rule after successful 1¢ flips.
+## Setup
 
-### Collect and analyze data
-
-Run `python3 collector.py` to collect markets that **closed yesterday in UTC**. Use `--start YYYY-MM-DD --end YYYY-MM-DD` for a date range; both dates are included. The script needs Python 3.9+ and internet access, but no API key.
-
-**Collected so far:** November 15, 2026 UTC—one calendar day of market closes, from 00:00 through 23:45 UTC. That is **not a rolling last 24 hours**. It covers 96 markets, including one that opened at 23:45 the previous day.
-
-For each selected market, the collector fetches its metadata and settlement result, all public non-block trades during that market, and 1-minute candles. It does not collect order-book history or place orders. Data goes to `data/kalshi_compact.sqlite3`: complete market and candle records, individual 1–5¢ YES/NO trades, and minute-level counts and volume for other trades. Rerunning a date skips completed trade and candle downloads.
-
-Run `python3 analyze.py` to summarize the 1¢ trades. The report describes public trades; it cannot tell whether our own order would have filled.
-
-The relevant market is the **Kalshi KXBTC15M contract**, whose settlement uses the official **CF Benchmarks Bitcoin Real-Time Index (BRTI)** under its contract terms. It is **not** a BTC/USDT contract; exchange BTC/USDT quotes cannot substitute for Kalshi's official settlement result.
-
-## 2. Hypothesis and proposed strategy
-
-### Proposed entry and exit
-
-1. At each eligible 15-minute market opening, **attempt to post a resting $0.01 BUY YES and $0.01 BUY NO limit order** for a predetermined fixed contract quantity.
-2. If one side fills, **attempt to cancel the unfilled opposite-side order** promptly. Cancellation is not instantaneous: partial fills, dual fills, queue position, and latency must be tracked in future execution testing.
-3. **Hold any purchased contracts to settlement**, looking for a low-probability outcome reversal.
-4. After a **successful 1¢ flip**, wait **50–80 completed 15-minute market intervals** before resuming entries. The exact cooldown length is a parameter to compare, not a demonstrated optimal range.
-5. **Keep position size fixed** across attempts. Although the slides call this a *martingale strategy*, it does **not** use traditional martingale stake doubling.
-
-**Research claim to test:** Roughly 1 in 100 eligible 1¢ purchases might win. This is a *hypothesis*, not an observed result or a promise that one win occurs per 100 orders. A posted bid is not a purchase, and a public trade at 1¢ is not proof our order would have filled.
-
-### Falsifiable statistical test
-
-- **H₀:** Among actually fillable $0.01 purchases made under the defined strategy, the probability of winning is **≤ 1%**.
-- **H₁:** Among those purchases, the probability of winning is **> 1%**.
-- Compare **no cooldown**, **50 intervals**, **65 intervals**, and **80 intervals** using clearly separated historical and out-of-sample periods. Define the cooldown trigger and count consistently.
-
-For one standard binary contract bought at $0.01 and held to a $1 winning settlement:
-
-| Outcome | Gross P&L per contract |
-|---|---:|
-| Win | +$0.99 |
-| Loss | −$0.01 |
-
-**Gross expected P&L:** `p(win) − $0.01` per purchased contract.  
-**Net expected P&L:** `p(win) − $0.01 − applicable fees − execution costs`.
-
-A 1% win rate is **gross break-even before costs**. Fees, rounding, actual fill probability, and contract exceptions matter. Buying both sides without a successful cancellation can materially change the payoff.
-
-## 3. Kalshi API and data schema
-
-**Read-only API base:** `https://external-api.kalshi.com/trade-api/v2`
-
-| GET endpoint | Intended use |
-|---|---|
-| `/series/KXBTC15M` | Series metadata, fees, contract terms |
-| `/markets?series_ticker=KXBTC15M&status=open&limit=100` | Discover currently open markets |
-| `/markets/{ticker}` | Market rules, timestamps, official result |
-| `/markets/{ticker}/orderbook` | YES/NO bid price levels and quantities |
-| `/markets/trades?ticker={ticker}&limit=1000&is_block_trade=false` | Executed trades and timestamps |
-| `/markets?series_ticker=KXBTC15M&status=settled` | Discover settled outcomes |
-| `/historical/cutoff` | Determine archive cutoffs |
-| `/historical/markets`, `/historical/trades` | Older observations, planned extension |
-
-Endpoint availability, schemas, pagination, fee rules, and historical access should be checked against current [Kalshi API documentation](https://docs.kalshi.com/). Public order-book data does not reveal our hypothetical position in the matching queue.
-
-### Future data needs
-
-- Market ticker/ID, series, open/close timestamps, official settlement result.
-- YES/NO bid levels, displayed quantities, trade price/quantity, execution timestamp, and available volume.
-- Request/capture timestamps, response status, source URL, pagination cursor, and collection errors.
-- Flags for missing data, market review, delayed settlement, and malformed observations.
-
-The compact database keeps raw market and candle records, individual 1–5¢ trades, and summaries for other trades.
-
-## 4. Collector deliverable
-
-The current read-only collector and 1¢ analysis cover one day. Remaining research work is to:
-
-- Expand to **at least 30 days** of observations and audit missing periods.
-- Compare cooldown and other hypotheses on data held out from the initial research period.
-- Collect live order books if execution and fill analysis becomes worthwhile.
-
-**Important:** A live collector started today cannot retroactively reconstruct historical order-book snapshots. Historical trades, candlesticks, and outcomes can support descriptive analysis, but do not prove that a resting 1¢ bid would have filled.
-
-## 5. Architecture
-
-```mermaid
-flowchart TD
-    A[Kalshi read-only API] --> B[Python collector]
-    B --> C[SQLite markets, candles, extreme trades, other-trade summaries]
-    C --> D[1¢ trade summary]
-    D --> E[Future research and paper testing]
-```
-
-| Component | Technology | Purpose |
-|---|---|---|
-| Data source | Kalshi API | Retrieve market data |
-| Collector | Python | Automate read-only collection |
-| Raw storage | `raw_json` for markets and candles | Preserve complete market metadata and candles |
-| Structured storage | SQLite | Enable reproducible queries |
-| Analysis | Python | Summarize observed 1¢ trades |
-| Future execution testing | Paper trading / fill-aware simulation | Assess realizable fills and cancellation behavior |
-
-## 6. Existing Week 1 research files
-
-The team's `kalshi_nov13` folder is documented as containing:
-
-```text
-kalshi_nov13/
-├── README.md
-├── SCHEMA.md
-├── SUBMISSION.md
-├── collector.py
-├── analyze.py
-├── demo_fixture.py
-├── schema.sql
-├── test_collector.py
-├── architecture.dot
-├── architecture.mmd
-├── architecture.png
-├── architecture.svg
-└── examples/synthetic/
-```
-
-The earlier `kalshi_nov13/` documentation describes the commands below. **This independent repository has its own collector**, so use the commands under **Run the collector** instead:
+1. Extract these files into a dedicated directory, or add them to the root of your existing BTC-15min-Bot- repository. Do not replace `data_collector.py` or `analyze.py`.
+2. Install Python 3.10+ and create a virtual environment:
 
 ```bash
-python collector.py --once --data-dir data
-python collector.py --interval 5 --data-dir data
-python -m unittest test_collector.py -v
-python analyze.py --db data/normalized.sqlite3 --out analysis
+python -m venv .venv
+source .venv/bin/activate       # macOS / Linux
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m unittest -v test_bot
 ```
 
-Those are outputs from the earlier folder, not this repository. The compact collector writes `data/kalshi_compact.sqlite3`; keep local data and any future API keys out of Git.
+3. Register a demo account at https://demo.kalshi.co/ and generate an API key. Demo and live credentials are separate. Both Ed25519 and RSA private keys are supported. Keep your key file local, outside your Git repository. Do not paste a private key into a chat or commit it to Git.
 
-## 7. Evaluation and success criteria
+macOS/Linux:
 
-Report separately:
+```bash
+export KALSHI_KEY_ID='your-demo-key-id'
+export KALSHI_PRIVATE_KEY_PATH='/absolute/path/to/your-demo-key.pem'
+python bot.py --mode demo
+```
 
-1. **Data coverage:** market windows observed, request success, missing periods, and number of settled markets.
-2. **Observed candidates:** 1¢ public trades, unique candidate markets, and corresponding official outcomes.
-3. **Uncertainty:** candidate win count/rate and **Wilson 95% confidence interval**; clearly identify trade-level proxy limitations and dependence.
-4. **Execution realism:** estimated or measured fill rate, queue priority assumptions, cancellation delays, and partial/dual fills.
-5. **Economic performance:** gross and net P&L, fees, drawdown, and exposure **only when execution assumptions are explicit**.
-6. **Cooldown effect:** compare 0/50/65/80-interval policies without hindsight selection; evaluate on held-out data.
+Windows PowerShell:
 
-A candidate win rate above 1% alone is **not** proof of a profitable, executable strategy. The primary claim remains unconfirmed until fill-aware testing and net-cost analysis are complete.
+```powershell
+$env:KALSHI_KEY_ID = 'your-demo-key-id'
+$env:KALSHI_PRIVATE_KEY_PATH = 'C:\path\to\your-demo-key.pem'
+python bot.py --mode demo
+```
 
-## 8. Roadmap
+If no eligible KXBTC15M market exists in demo, the process remains idle. The demo environment's product availability and price behavior can differ from production. No production credentials are needed to run tests.
 
-- [x] Define initial strategy hypothesis and Week 1 architecture.
-- [x] Document read-only collector and local synthetic-fixture workflow in the Nov 13 deliverable.
-- [ ] Collect and validate at least 30 days of real KXBTC15M observations.
-- [ ] Extend historical coverage where API data permits.
-- [ ] Produce descriptive 1¢ candidate and settlement reports.
-- [ ] Test 50–80 interval cooldown hypotheses against baseline policies.
-- [ ] Build a queue-aware, fee-aware backtesting model.
-- [ ] Paper-test simultaneous YES/NO orders and opposite-side cancellation.
-- [ ] Review results and risk controls before considering any live execution.
+## Live operation (only after integration testing)
 
+The production mode can submit real-money orders. Review the code, verify eligibility and account permissions, reconcile your account, use a dedicated account/subaccount, check actual fee terms, and test order mapping, fills, expiration and cancellation in demo first. Set the environment variables to production credentials only when you deliberately switch to live. Start with smaller size and a reserve cap, e.g. `python bot.py --mode live --confirm-live --qty 10 --max-daily-reserve 4`. The full strategy uses `--qty 100 --max-daily-reserve 40`. The default mode never chooses production. Use only one instance per account and state path; do not manually enter overlapping trades. The program is not a substitute for monitoring the exchange. An optional lower reserve cap can enforce a smaller budget but reduces the number of attempted slots. The proposed pitch's $10 daily loss and $25 drawdown limits are not implemented as P&L-based limits; the reserve cap is a separate control. Do not treat this as production-ready without end-to-end testing and additional risk controls.
 
+## Operation and recovery
+
+- `python bot.py --help` lists flags. Default poll interval 2 seconds; default opening grace 60 seconds. Keep the terminal open or use a supervised service with reliable network and accurate system clock. It does not run inside ChatGPT. Ctrl+C requests shutdown and best-effort cancellation of known resting orders. Confirm cancellation in Kalshi manually. Exchange-side expiration is a fallback, not a guarantee of zero execution risk.
+- Logs show submissions, cancellations and settlement. `state/demo.json` and `state/live.json` store each market, its intended and actual order IDs, fill quantities, reported fees, modeled limit-price P&L and locked days. Keep the state file and its backups; don't move, delete, or reset it while positions or orders are unresolved. FileLock prevents two processes from sharing one state file; separate paths cannot protect against each other. The state is bound to mode, API key ID hash, subaccount and quantity. Changing size or rotating keys requires a reviewed migration after all orders are reconciled; do not reset state mid-session.
+- If a POST times out or the exchange rejects it, the recorded intent remains unresolved until an order with its unique client ID appears. This intentionally favors no duplicate order over automatic recovery. If it never appears, stop the process, review the exchange's order history and positions and reconcile the intent manually before a reviewed state repair; don't simply delete the file. If a cancellation fails, inspect the exchange; the bot cannot guarantee cancellation when disconnected. The server expiration is still attached to submitted orders.
+- The bot uses REST polling; matching-engine state may be ahead of API reads. A WebSocket user-order/fill stream and broker-side risk controls are recommended for a production deployment. No guarantee of 100-contract fills, simultaneous submissions, settlement timing or positive returns.
+
+## Files
+
+- `bot.py`: scheduling, signed API client, order placement/reconciliation, daily lock, state persistence.
+- `test_bot.py`: eleven deterministic offline tests (no API credentials or network required).
+- `requirements.txt`: Python dependencies.
+- `.gitignore`: ignore state, virtual environments, credentials and logs.
+
+## API references (checked December 7, 2026)
+
+- https://docs.kalshi.com/getting_started/api_keys
+- https://docs.kalshi.com/getting_started/demo_env
+- https://docs.kalshi.com/api-reference/orders/create-order-v2
+- https://docs.kalshi.com/api-reference/orders/cancel-order-v2
+- https://docs.kalshi.com/api-reference/orders/get-orders
+- https://docs.kalshi.com/api-reference/market/get-market
+- https://docs.kalshi.com/api-reference/market/get-markets
