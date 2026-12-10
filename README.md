@@ -73,3 +73,21 @@ The production mode can submit real-money orders. Review the code, verify eligib
 - https://docs.kalshi.com/api-reference/orders/get-orders
 - https://docs.kalshi.com/api-reference/market/get-market
 - https://docs.kalshi.com/api-reference/market/get-markets
+
+## Read-only research and paper simulation
+
+`collector.py`, `candle_scan.py`, `candle_prelim.py`, `backtest.py`, and `paper.py` are separate from the authenticated `bot.py` above. They use public market data only and never submit orders. Python 3.10+ and the standard library are sufficient for these scripts.
+
+The local, Git-ignored `data/kalshi_compact.sqlite3` contains 2,848 settled markets and 42,720 minute candles for November 10–December 9, 2026 UTC. Its 1¢ trade backfill is complete for 559 markets. The candle analysis excludes partial edge evenings, leaving 29 complete Eastern evenings and a December 1–8 chronological holdout.
+
+```bash
+# Existing local candles; no API calls.
+python3 candle_prelim.py --start 2026-11-10 --end 2026-12-09 --oos-start 2026-12-01
+# Trade-based backtest only on markets whose 1¢ trade download finished.
+python3 backtest.py --start 2026-11-10 --end 2026-12-09 --evening-start 2026-11-10 --evening-end 2026-12-08 --oos-start 2026-12-01 --require-kind trades_candidate_0.01 --quantity 100
+# Read-only live paper simulation, 10 contracts per bid by default.
+python3 paper.py --db data/paper_evening.sqlite3 --interval 15
+python3 -m unittest discover -s tests -v
+```
+
+The candle analysis reports two distinct assumptions: the presentation's one assumed $1 fill per unlocked market, and a first-touch scenario that skips same-minute YES/NO ties. Neither verifies executable fills. `collector.py --candidate-only` can resume the 1¢ trade backfill using stored candles; `candle_scan.py` batches candle requests. The trade backtest applies price, taker direction, configurable queue ahead, participation, and fees before simulating a fill. These are still estimates, not evidence of queue position or our own fills.
